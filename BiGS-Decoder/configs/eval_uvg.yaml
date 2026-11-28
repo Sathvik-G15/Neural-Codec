@@ -1,0 +1,37 @@
+# BiGS-Decoder Evaluation Configuration
+
+evaluation:
+  uvg_dir: "../data/uvg"
+  sequences:
+    - "Beauty"
+    - "Bosphorus"
+    - "HoneyBee"
+    - "Jockey"
+    - "ReadySetGo"
+    - "ShakeNDry"
+    - "YachtRide"
+  max_frames: 30
+  num_runs: 5          # Runs per frame for latency averaging
+
+tiers: [1, 2, 3, 4]
+
+output:
+  results_dir: "results/uvg_benchmark"
+  save_json: true
+  save_plots: true
+  plot_dpi: 150
+
+# Approximate GFLOPs per tier (from profiling)
+# Used for Quality vs Compute and Marginal Efficiency plots
+tier_gflops:
+  1: 12
+  2: 42
+  3: 95
+  4: 156
+
+metrics:
+  compute_vmaf: true
+  compute_msssim: true
+  compute_psnr: true
+  compute_latency: true
+  compute_fps: true

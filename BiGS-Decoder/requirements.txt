@@ -1,0 +1,32 @@
+# BiGS-Decoder Requirements
+# Core
+torch>=2.0.0
+torchvision>=0.15.0
+numpy>=1.21.0
+pillow>=9.0.0
+pyyaml>=6.0
+
+# Training
+tensorboard>=2.10.0
+tqdm>=4.64.0
+psutil>=5.9.0
+
+# Evaluation metrics
+pytorch-msssim>=1.0.0
+# vmaf>=1.0.0  # Optional - install separately if needed
+
+# Plotting
+matplotlib>=3.5.0
+seaborn>=0.11.0
+
+# Data handling
+opencv-python-headless>=4.5.0
+
+# Development
+# pytest>=7.0.0
+# black>=22.0.0
+# flake8>=4.0.0
+
+# CUDA extensions (build from source)
+# The RANS entropy coder requires building the C++ extension
+# Run: python setup.py build_ext --inplace

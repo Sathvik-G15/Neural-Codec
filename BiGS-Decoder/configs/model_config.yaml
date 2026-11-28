@@ -1,0 +1,129 @@
+# BiGS-Decoder Model Architecture Configuration
+
+model:
+  name: "BiGS-Decoder"
+  version: "1.0"
+  description: "Bitstream-Guided Spatio-Channel Adaptive Decoder for Real-Time Neural Video Streaming"
+
+# Channel configuration
+channels:
+  out_channel_M: 96      # Latent channels from entropy decoder
+  out_channel_N: 64      # Max decoder internal channels (context)
+  out_channel_mv: 128    # Motion feature channels
+  
+  # Tier channel counts (any-width slicing)
+  tier_channels:
+    1: 16   # Minimal - mobile/edge
+    2: 32   # Low
+    3: 48   # Medium
+    4: 64   # Full quality
+
+# Sliced Contextual Decoder
+sliced_decoder:
+  part1:
+    # Upsampling pathway: 96 -> max_N (64) via 4x subpel_conv3x3
+    # Each: Conv2d(in_ch, out_ch*4, 3) + PixelShuffle(2)
+    layers:
+      - name: "up1"
+        in_ch: 96
+        out_ch: 64
+        upsample: 2
+      - name: "gdn1"
+        type: "IGDN"
+      - name: "up2"
+        in_ch: 64
+        out_ch: 64
+        upsample: 2
+      - name: "gdn2"
+        type: "IGDN"
+      - name: "res1"
+        type: "ResBlock"
+        channels: 64
+      - name: "up3"
+        in_ch: 64
+        out_ch: 64
+        upsample: 2
+      - name: "gdn3"
+        type: "IGDN"
+      - name: "res2"
+        type: "ResBlock"
+        channels: 64
+      - name: "up4"
+        in_ch: 64
+        out_ch: 64
+        upsample: 2
+  
+  part2:
+    # Context fusion: 2*ch -> ch -> 3 (RGB)
+    fuse_conv:
+      in_ch: 128  # 2 * max_N
+      out_ch: 64
+      kernel: 3
+    fuse_res1:
+      type: "ResBlock"
+      channels: 64
+    fuse_res2:
+      type: "ResBlock"
+      channels: 64
+    out_conv:
+      in_ch: 64
+      out_ch: 3
+      kernel: 3
+
+# Salience Mask (Bitstream-Derived)
+salience_mask:
+  router:
+    tier_ratios:
+      1: 0.0    # 0% refinement
+      2: 0.25   # 25% patches
+      3: 0.50   # 50% patches
+      4: 1.0    # 100% dense
+    macroblock_size: 16
+    pooling: "avg_pool2d"
+    expansion: "nearest"
+  
+  booster:
+    type: "SpatialFrequencyBooster"
+    channels: 32
+    architecture: "3-layer CNN (3->32->32->3)"
+    zero_init_final: true
+
+# RDD (Reference-Display Decoupled) Buffer
+rdd_buffer:
+  enabled: true
+  reference_channels: 64   # Always full 64ch for temporal prediction
+  display_tiers: [1, 2, 3, 4]
+
+# Training
+training:
+  freeze_modules:
+    - "opticFlow"
+    - "mvEncoder"
+    - "mvDecoder_part1"
+    - "mvDecoder_part2"
+    - "contextualEncoder"
+    - "priorEncoder"
+    - "priorDecoder"
+    - "mvpriorEncoder"
+    - "mvpriorDecoder"
+    - "entropy_parameters"
+    - "auto_regressive"
+    - "auto_regressive_mv"
+    - "entropy_parameters_mv"
+    - "temporalPriorEncoder"
+    - "bitEstimator_z"
+    - "bitEstimator_z_mv"
+    - "gaussian_encoder"
+    - "feature_extract"
+    - "context_refine"
+  
+  trainable_modules:
+    - "decoder"      # SlicedContextualDecoder
+    - "booster"      # SpatialFrequencyBooster
+
+# Bitstream Compatibility
+bitstream:
+  compatible_with: "DCVC (standard)"
+  encoder_frozen: true
+  entropy_models_frozen: true
+  motion_network_frozen: true

@@ -1,0 +1,48 @@
+# BiGS-Decoder Training Configuration
+# Sandwich-Rule In-Place Distillation
+
+model:
+  out_channel_M: 96
+  out_channel_N: 64
+  tier_channels: [16, 32, 48, 64]  # Tier 1, 2, 3, 4
+  booster_channels: 32
+
+training:
+  data_root: "../data/vimeo90k"
+  patch_size: 256
+  batch_size: 8
+  epochs: 300
+  lr: 1e-4
+  lambda_rd: 0.0483        # DCVC quality 3 (PSNR)
+  lambda_distill: 0.5      # Distillation weight for sandwich rule
+  warmup_epochs: 0         # No separate warmup - sandwich rule handles it
+  grad_clip: 1.0
+  num_workers: 4
+  seed: 0
+
+  # Tier sampling weights for random tier selection
+  # Higher weight for deeper tiers (as in original plan)
+  tier_weights: [1, 1, 2, 3]  # For tiers 1,2,3,4
+
+logging:
+  log_dir: "logs/sandwich"
+  ckpt_dir: "checkpoints/sandwich"
+  tensorboard: true
+  log_interval: 100        # Steps
+  memory_log_interval: 1000  # Steps
+  val_interval: 1          # Epochs
+  val_samples: 100         # Max validation samples per epoch
+
+checkpointing:
+  save_best: true
+  save_every_n_epochs: 50
+  keep_last_n: 3
+  atomic_save: true
+
+kaggle_optimizations:
+  use_amp: true
+  spawn_workers: true
+  file_system_sharing: true
+  pin_memory: false
+  persistent_workers: true
+  prefetch_factor: 2
