@@ -454,8 +454,6 @@ class Trainer:
         for tier in [1, 2, 3, 4]:
             metrics[f'psnr_tier{tier}'] = tier_psnrs[tier] / n
         return metrics
-            metrics[f'psnr_tier{tier}'] = tier_psnrs[tier] / n
-        return metrics
 
     # ------------------------------------------------------------------
 
