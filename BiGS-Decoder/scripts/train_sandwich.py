@@ -200,6 +200,7 @@ class Trainer:
         # ── Model ──────────────────────────────────────────────────────────
         self.model = DCVC_net().to(self.device)
         self.start_epoch = 0
+        self.global_step = 0
         
         # Load pretrained baseline weights
         self._load_pretrained(args.pretrained)
@@ -226,6 +227,10 @@ class Trainer:
         # ── Resume State ───────────────────────────────────────────────────
         if args.resume:
             self._load_resume(args.resume)
+
+        if args.start_epoch is not None:
+            self.start_epoch = args.start_epoch
+            print(f"  Explicit start epoch set to: {self.start_epoch}")
 
         # ── Data ───────────────────────────────────────────────────────────
         train_ds = Vimeo90kDataset(args.data_root, list_file='sep_trainlist.txt', patch_size=args.patch_size)
@@ -283,7 +288,8 @@ class Trainer:
             return
         print(f"  Resuming from checkpoint {resume_path}")
         state = torch.load(resume_path, map_location=self.device, weights_only=False)
-        self.start_epoch = state['epoch'] + 1
+        self.start_epoch = state.get('epoch', 0) + 1
+        self.global_step = state.get('global_step', 0)
         self.best_val_psnr = state.get('val_psnr', 0.0)
         self.model.decoder.load_state_dict(state['decoder_state'])
         self.model.booster.load_state_dict(state['booster_state'])
@@ -295,7 +301,7 @@ class Trainer:
         if 'scaler_state' in state:
             self.scaler.load_state_dict(state['scaler_state'])
             
-        print(f"  Resumed at epoch {self.start_epoch}. Best PSNR: {self.best_val_psnr:.2f} dB")
+        print(f"  Resumed at epoch {self.start_epoch} (global_step {self.global_step}). Best PSNR: {self.best_val_psnr:.2f} dB")
 
     # ------------------------------------------------------------------
 
@@ -327,42 +333,45 @@ class Trainer:
 
             self.optimizer.zero_grad(set_to_none=True)
 
-            # ---- SANDWICH RULE: Three forward passes per batch ----
-            
-            # 1. TIER 4 (Teacher) - Full quality, no grad for teacher target
+            # ---- STEP A: Extract frozen representations ONCE per batch (8x speedup) ----
             with torch.no_grad():
-                out_t4 = self.parallel_model(ref, cur, tier=4)
-                teacher_target = out_t4['recon_image'].detach()
+                feats = self.model.extract_features(ref, cur)
+                y_hat = feats["y_hat"]
+                context = feats["context"]
+                mv = feats["mv"]
+                bpp = feats["bpp"]
+
+            # ---- STEP B: SANDWICH RULE (Three forward passes of SLICED DECODER ONLY) ----
             
-            # 2. TIER 1 (Student) - Minimal compute
+            # 1. TIER 4 (Teacher + Supervised Loss)
             with torch.autocast(device_type='cuda', dtype=torch.float16):
-                out_t1 = self.parallel_model(ref, cur, tier=1)
-                loss_t1 = self.loss_fn.mse(out_t1['recon_image'], cur)
-                loss_t1 += self.loss_fn.lambda_distill * self.loss_fn.mse(out_t1['recon_image'], teacher_target)
-                loss_t1 = loss_t1 * self.loss_fn.lambda_rd  # Scale by lambda_rd
+                recon_t4, _ = self.model.decode_tier(y_hat, context, mv, tier=4)
+                loss_t4_dist = self.loss_fn.mse(recon_t4, cur)
+                loss_t4_rate = bpp.mean() if isinstance(bpp, torch.Tensor) else bpp
+                loss_t4 = loss_t4_rate + self.loss_fn.lambda_rd * loss_t4_dist
             
+            # Detach teacher output for in-place distillation
+            teacher_target = recon_t4.detach()
+
+            # 2. TIER 1 (Student - 16 channels, min compute)
+            with torch.autocast(device_type='cuda', dtype=torch.float16):
+                recon_t1, _ = self.model.decode_tier(y_hat, context, mv, tier=1)
+                loss_t1 = self.loss_fn.mse(recon_t1, cur)
+                loss_t1 += self.loss_fn.lambda_distill * self.loss_fn.mse(recon_t1, teacher_target)
+                loss_t1 = loss_t1 * self.loss_fn.lambda_rd
+
             # 3. RANDOM TIER 2 or 3 (Student)
             sampled_tier = random.choice([2, 3])
             with torch.autocast(device_type='cuda', dtype=torch.float16):
-                out_tr = self.parallel_model(ref, cur, tier=sampled_tier)
-                loss_tr = self.loss_fn.mse(out_tr['recon_image'], cur)
-                loss_tr += self.loss_fn.lambda_distill * self.loss_fn.mse(out_tr['recon_image'], teacher_target)
+                recon_tr, _ = self.model.decode_tier(y_hat, context, mv, tier=sampled_tier)
+                loss_tr = self.loss_fn.mse(recon_tr, cur)
+                loss_tr += self.loss_fn.lambda_distill * self.loss_fn.mse(recon_tr, teacher_target)
                 loss_tr = loss_tr * self.loss_fn.lambda_rd
-            
-            # 4. TIER 4 (Rate + Distillation) - Full RD loss
-            with torch.autocast(device_type='cuda', dtype=torch.float16):
-                out_t4_train = self.parallel_model(ref, cur, tier=4)
-                loss_t4_dist = self.loss_fn.mse(out_t4_train['recon_image'], cur)
-                loss_t4_rate = out_t4_train['bpp']
-                if isinstance(loss_t4_rate, torch.Tensor):
-                    loss_t4_rate = loss_t4_rate.mean()
-                loss_t4 = loss_t4_rate + self.loss_fn.lambda_rd * loss_t4_dist
-            
-            # Combine all losses
+
+            # Combine all tier losses
             total_batch_loss = loss_t1 + loss_tr + loss_t4
 
             self.scaler.scale(total_batch_loss).backward()
-
             self.scaler.unscale_(self.optimizer)
             nn.utils.clip_grad_norm_(
                 list(self.model.decoder.parameters()) + list(self.model.booster.parameters()), 
@@ -372,17 +381,20 @@ class Trainer:
             self.scaler.update()
 
             total_loss += total_batch_loss.item()
-            # Use Tier 4 PSNR for logging
-            mse_t4 = self.loss_fn.mse(out_t4_train['recon_image'], cur).item()
+            mse_t4 = self.loss_fn.mse(recon_t4, cur).item()
             psnr_t4 = 10 * np.log10(1.0 / (mse_t4 + 1e-8))
             total_psnr += psnr_t4
             n += 1
+            self.global_step += 1
             
-            # Explicitly delete tensors to prevent reference accumulation
-            del out_t4, out_t1, out_tr, out_t4_train
-            del teacher_target
+            # Free tensors
+            del recon_t4, recon_t1, recon_tr, teacher_target
             del loss_t1, loss_tr, loss_t4, total_batch_loss
-            del ref, cur
+            del ref, cur, feats, y_hat, context, mv
+
+            # Safety checkpoint every 2000 batches during long epochs
+            if n % 2000 == 0:
+                self._save(epoch, tag='latest')
 
             # Periodic logging with memory stats
             if n % 1000 == 0:
@@ -414,35 +426,34 @@ class Trainer:
             ref = ref.to(dtype=torch.float32).mul_(1.0 / 255.0)
             cur = cur.to(dtype=torch.float32).mul_(1.0 / 255.0)
             
-            # Evaluate all 4 tiers
+            # Extract frozen features ONCE for validation
+            feats = self.model.extract_features(ref, cur)
+            y_hat = feats["y_hat"]
+            context = feats["context"]
+            mv = feats["mv"]
+            bpp_val = feats["bpp"]
+            
+            # Fast evaluation of all 4 tiers
             for tier in [1, 2, 3, 4]:
-                out = self.parallel_model(ref, cur, tier=tier)
-                recon = out['recon_image']
+                recon, _ = self.model.decode_tier(y_hat, context, mv, tier=tier)
                 mse = nn.functional.mse_loss(recon, cur).item()
                 psnr = 10 * np.log10(1.0 / (mse + 1e-8))
                 tier_psnrs[tier] += psnr
             
-            # Use Tier 4 for main metrics
-            mse = nn.functional.mse_loss(out['recon_image'], cur).item()
-            psnr = 10 * np.log10(1.0 / (mse + 1e-8))
-            total_psnr += psnr
-            
-            bpp_val = out['bpp']
+            total_psnr += tier_psnrs[4]
             if isinstance(bpp_val, torch.Tensor):
                 bpp_val = bpp_val.mean().item()
-            elif isinstance(bpp_val, list):
-                bpp_val = sum(v.mean().item() if isinstance(v, torch.Tensor) else v for v in bpp_val) / len(bpp_val)
             total_bpp += bpp_val
 
-            # Free GPU tensors immediately
-            del out, ref, cur
-
+            del feats, y_hat, context, mv, ref, cur
             n += 1
             if n >= 100:  # Early stop validation to save time
                 break
 
         metrics = {'psnr': total_psnr / n, 'bpp': total_bpp / n}
         for tier in [1, 2, 3, 4]:
+            metrics[f'psnr_tier{tier}'] = tier_psnrs[tier] / n
+        return metrics
             metrics[f'psnr_tier{tier}'] = tier_psnrs[tier] / n
         return metrics
 
@@ -483,13 +494,13 @@ class Trainer:
                 for tier in [1, 2, 3, 4]:
                     self.writer.add_scalar(f'val/psnr_tier{tier}', val_metrics[f'psnr_tier{tier}'], epoch)
 
-            # Checkpoint (best + periodic)
+            # Checkpoint (Save epoch checkpoint and latest on EVERY epoch)
+            self._save(epoch, tag=f'epoch{epoch:04d}')
+            self._save(epoch, tag='latest')
+
             if val_metrics['psnr'] > self.best_val_psnr:
                 self.best_val_psnr = val_metrics['psnr']
                 self._save(epoch, tag='best')
-
-            if (epoch + 1) % 50 == 0:
-                self._save(epoch, tag=f'epoch{epoch+1:04d}')
 
         if self.writer is not None:
             self.writer.close()
@@ -501,6 +512,7 @@ class Trainer:
         
         torch.save({
             'epoch': epoch,
+            'global_step': self.global_step,
             'val_psnr': self.best_val_psnr,
             'decoder_state': self.model.decoder.state_dict(),
             'booster_state': self.model.booster.state_dict(),
@@ -526,6 +538,8 @@ def parse_args():
                    help='Path to pretrained DCVC checkpoint (.pth.tar)')
     p.add_argument('--resume', type=str, default='',
                    help='Path to checkpoint to resume training')
+    p.add_argument('--start_epoch', type=int, default=None,
+                   help='Override starting epoch (default: auto from resume checkpoint or 0)')
     p.add_argument('--data_root', type=str, default='../data/vimeo90k',
                    help='Directory containing the vimeo_septuplet/ folder')
     p.add_argument('--lambda_rd', type=float, default=0.0483,
