@@ -360,10 +360,14 @@ class Trainer:
                 loss_t1 += self.loss_fn.lambda_distill * self.loss_fn.mse(recon_t1, teacher_target)
                 loss_t1 = loss_t1 * self.loss_fn.lambda_rd
 
-            # 3. RANDOM TIER 2 or 3 (Student)
-            sampled_tier = random.choice([2, 3])
+            # 3. CONTINUOUS-WIDTH STUDENT (Universally Slimmable Sandwich Rule)
+            # Samples any width in [16, 64] and salience ratio in [0.0, 1.0]
+            # so continuous quality q in [0, 1] scales smoothly without step drops.
+            sampled_q = random.random()
             with torch.autocast(device_type='cuda', dtype=torch.float16):
-                recon_tr, _ = self.model.decode_tier(y_hat, context, mv, tier=sampled_tier)
+                recon_tr, _ = self.model.decode_tier(
+                    y_hat, context, mv, quality=sampled_q
+                )
                 loss_tr = self.loss_fn.mse(recon_tr, cur)
                 loss_tr += self.loss_fn.lambda_distill * self.loss_fn.mse(recon_tr, teacher_target)
                 loss_tr = loss_tr * self.loss_fn.lambda_rd
@@ -415,8 +419,9 @@ class Trainer:
     @torch.no_grad()
     def validate(self, epoch: int) -> dict:
         self.model.eval()
-        total_psnr = total_bpp = 0.0
+        total_bpp = 0.0
         tier_psnrs = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.0}
+        mid_psnr = 0.0
         n = 0
 
         for ref, cur in self.val_loader:
@@ -433,14 +438,17 @@ class Trainer:
             mv = feats["mv"]
             bpp_val = feats["bpp"]
             
-            # Fast evaluation of all 4 tiers
+            # Fast evaluation of all 4 tiers + intermediate q=0.50 (40ch)
             for tier in [1, 2, 3, 4]:
                 recon, _ = self.model.decode_tier(y_hat, context, mv, tier=tier)
                 mse = nn.functional.mse_loss(recon, cur).item()
                 psnr = 10 * np.log10(1.0 / (mse + 1e-8))
                 tier_psnrs[tier] += psnr
+
+            recon_mid, _ = self.model.decode_tier(y_hat, context, mv, quality=0.5)
+            mse_mid = nn.functional.mse_loss(recon_mid, cur).item()
+            mid_psnr += 10 * np.log10(1.0 / (mse_mid + 1e-8))
             
-            total_psnr += tier_psnrs[4]
             if isinstance(bpp_val, torch.Tensor):
                 bpp_val = bpp_val.mean().item()
             total_bpp += bpp_val
@@ -450,7 +458,7 @@ class Trainer:
             if n >= 100:  # Early stop validation to save time
                 break
 
-        metrics = {'psnr': total_psnr / n, 'bpp': total_bpp / n}
+        metrics = {'psnr': tier_psnrs[4] / n, 'psnr_q50': mid_psnr / n, 'bpp': total_bpp / n}
         for tier in [1, 2, 3, 4]:
             metrics[f'psnr_tier{tier}'] = tier_psnrs[tier] / n
         return metrics
@@ -479,7 +487,8 @@ class Trainer:
                 f"val_psnr={val_metrics['psnr']:.2f}  "
                 f"val_bpp={val_metrics['bpp']:.4f}  "
                 f"lr={lr:.2e}"
-                f"{tier_str}"
+                f"{tier_str}  "
+                f"Q0.5={val_metrics['psnr_q50']:.2f}"
             )
 
             # TensorBoard

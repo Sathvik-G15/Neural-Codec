@@ -122,20 +122,41 @@ class SlicedContextualDecoder(nn.Module):
         rgb = F.conv2d(h, w_out, b_out, padding=1)
         return torch.clamp(rgb, 0.0, 1.0)
 
-    def forward(self, y_hat: torch.Tensor, context: torch.Tensor, tier: int = 4) -> torch.Tensor:
-        """Full forward pass at specified tier.
+    def quality_to_channels(self, quality: float) -> int:
+        """Map continuous quality q in [0.0, 1.0] to channel width in [16, max_N]."""
+        q = max(0.0, min(1.0, float(quality)))
+        min_ch = min(16, self.max_N)
+        ch = min_ch + int(round(q * (self.max_N - min_ch)))
+        return max(1, min(self.max_N, ch))
+
+    def forward(
+        self,
+        y_hat: torch.Tensor,
+        context: torch.Tensor,
+        tier: int = 4,
+        ch: int = None,
+        quality: float = None,
+    ) -> torch.Tensor:
+        """Full forward pass at discrete tier, continuous quality, or explicit channel width.
         
         Args:
             y_hat: [B, 96, H/16, W/16] quantized latent from entropy decoder
             context: [B, 64, H, W] motion-compensated context (always 64 channels)
-            tier: 1, 2, 3, or 4
+            tier: 1, 2, 3, or 4 (used if ch and quality are None)
+            ch: explicit channel count in [1, max_N]
+            quality: continuous quality in [0.0, 1.0] (used if ch is None)
             
         Returns:
             recon: [B, 3, H, W] reconstructed frame
         """
-        ch = self.TIER_CHANNELS[tier]
-        features = self.forward_part1(y_hat, ch)
-        recon = self.forward_part2(features, context, ch)
+        if ch is not None:
+            target_ch = max(1, min(self.max_N, int(ch)))
+        elif quality is not None:
+            target_ch = self.quality_to_channels(quality)
+        else:
+            target_ch = self.TIER_CHANNELS[tier]
+        features = self.forward_part1(y_hat, target_ch)
+        recon = self.forward_part2(features, context, target_ch)
         return recon
 
     def _sliced_resblock(self, resblock: ResBlock, x: torch.Tensor, ch: int) -> torch.Tensor:

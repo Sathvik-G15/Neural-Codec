@@ -446,21 +446,41 @@ class DCVC_net(nn.Module):
             'context': context,
         }
 
-    def decompress(self, referframe, mv_y_string, mv_z_string, y_string, z_string, height, width, tier=4):
-        """Decompress at specified tier.
+    def decompress(
+        self,
+        referframe,
+        mv_y_string,
+        mv_z_string,
+        y_string,
+        z_string,
+        height,
+        width,
+        tier=4,
+        quality=None,
+        channels=None,
+        salience_ratio=None,
+    ):
+        """Decompress at discrete tier, continuous quality [0..1], or explicit (channels, salience_ratio).
         
         Args:
-            tier: 1, 2, 3, or 4
+            tier: 1, 2, 3, or 4 (used if quality/channels are None)
+            quality: continuous quality in [0.0, 1.0]
+            channels: explicit decoder channel width in [1, 64]
+            salience_ratio: explicit spatial booster ratio in [0.0, 1.0]
             
         Returns:
             dict with recon_image, context_ref (for RDD), mask, bpp
         """
         core = self._decompress_core(referframe, mv_y_string, mv_z_string, y_string, z_string, height, width)
-        
-        recon_base = self.decoder(core['y_hat'], core['context'], tier=tier)
-        mask = BitstreamSalienceRouter.get_mask(core['mv'], core['y_hat'], tier=tier)
-        recon_display = self.booster(recon_base, mask)
-        recon_display = torch.clamp(recon_display, 0.0, 1.0)
+        recon_display, mask = self.decode_tier(
+            core['y_hat'],
+            core['context'],
+            core['mv'],
+            tier=tier,
+            quality=quality,
+            channels=channels,
+            salience_ratio=salience_ratio,
+        )
 
         # RDD Buffer: Return display frame + full reference context for next frame
         return {
@@ -566,25 +586,49 @@ class DCVC_net(nn.Module):
             "bpp": bpp,
         }
 
-    def decode_tier(self, y_hat, context, mv, tier: int = 4):
-        """Decode a specific compute tier from pre-extracted features."""
+    def decode_tier(
+        self,
+        y_hat,
+        context,
+        mv,
+        tier: int = 4,
+        quality: float = None,
+        channels: int = None,
+        salience_ratio: float = None,
+    ):
+        """Decode at a discrete tier, continuous quality [0..1], or explicit (channels, salience_ratio)."""
         t = tier if (1 <= tier <= 4) else 4
-        recon_base = self.decoder(y_hat, context, tier=t)
-        mask = BitstreamSalienceRouter.get_mask(mv, y_hat, tier=t)
+        if channels is not None or quality is not None:
+            recon_base = self.decoder(y_hat, context, ch=channels, quality=quality)
+            ratio = salience_ratio if salience_ratio is not None else quality
+            mask = BitstreamSalienceRouter.get_mask(mv, y_hat, ratio=ratio)
+        else:
+            recon_base = self.decoder(y_hat, context, tier=t)
+            mask = BitstreamSalienceRouter.get_mask(mv, y_hat, tier=t, ratio=salience_ratio)
         recon_display = self.booster(recon_base, mask)
         return torch.clamp(recon_display, 0.0, 1.0), mask
 
-    def forward(self, referframe, input_image, tier=4):
+    def forward(
+        self,
+        referframe,
+        input_image,
+        tier=4,
+        quality: float = None,
+        channels: int = None,
+        salience_ratio: float = None,
+    ):
         """Forward pass for training and inference.
         
         Args:
             referframe: Reference frame (previous reconstructed frame)
             input_image: Current frame to encode
-            tier: Compute tier (1-4).
+            tier: Discrete compute tier (1-4).
+            quality: Optional continuous quality in [0.0, 1.0].
+            channels: Optional explicit decoder channel width in [1, 64].
+            salience_ratio: Optional explicit spatial booster ratio in [0.0, 1.0].
             
         Returns:
-            dict with bpp, recon_image (tier output), recon_images (all tiers),
-            context_ref (for RDD), mv, y_hat
+            dict with bpp, recon_image, recon_images, context_ref (for RDD), mv, y_hat
         """
         feats = self.extract_features(referframe, input_image)
         compressed_y_renorm = feats["y_hat"]
@@ -604,8 +648,16 @@ class DCVC_net(nn.Module):
             recon_image = recon_images[tier - 1] if 1 <= tier <= 4 else recon_images[-1]
             mask = masks[tier - 1] if 1 <= tier <= 4 else masks[-1]
         else:
-            # INFERENCE / EVAL: Only compute the requested tier to save compute
-            recon_image, mask = self.decode_tier(compressed_y_renorm, context, quant_mv_upsample_refine, tier=tier)
+            # INFERENCE / EVAL: Only compute the requested operating point to save compute
+            recon_image, mask = self.decode_tier(
+                compressed_y_renorm,
+                context,
+                quant_mv_upsample_refine,
+                tier=tier,
+                quality=quality,
+                channels=channels,
+                salience_ratio=salience_ratio,
+            )
             recon_images = [recon_image]
             masks = [mask]
 

@@ -19,19 +19,28 @@ class BitstreamSalienceRouter:
     TIER_RATIOS = {1: 0.0, 2: 0.25, 3: 0.50, 4: 1.0}
 
     @staticmethod
-    def get_mask(mv: torch.Tensor, y_hat: torch.Tensor, tier: int = 4) -> torch.Tensor:
+    def get_mask(
+        mv: torch.Tensor,
+        y_hat: torch.Tensor,
+        tier: int = 4,
+        ratio: float = None,
+    ) -> torch.Tensor:
         """
         Compute salience mask from motion vectors and latent magnitudes.
         
         Args:
             mv: [B, 2, H, W] decoded motion vectors (full resolution)
             y_hat: [B, M, H/16, W/16] quantized latents from entropy decoder
-            tier: 1, 2, 3, or 4
+            tier: 1, 2, 3, or 4 (used if ratio is None)
+            ratio: continuous spatial refinement ratio in [0.0, 1.0]
             
         Returns:
             mask: [B, 1, H, W] binary mask (0 or 1) indicating refinement regions
         """
-        ratio = BitstreamSalienceRouter.TIER_RATIOS[tier]
+        if ratio is None:
+            ratio = BitstreamSalienceRouter.TIER_RATIOS[tier]
+        else:
+            ratio = max(0.0, min(1.0, float(ratio)))
         B, _, H, W = mv.shape
 
         if ratio <= 0.0:
