@@ -125,9 +125,24 @@ def train(args):
 
     ckpt_dir = Path(args.ckpt_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    start_epoch = 0
     best_psnr = -1.0
 
-    for epoch in range(args.epochs):
+    if args.resume and Path(args.resume).exists():
+        print(f"  Resuming UniversalAdaptiveEnhancer from {args.resume}")
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["state_dict"])
+        if "optimizer_state" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+        start_epoch = ckpt.get("epoch", 0) + 1
+        best_psnr = ckpt.get("val_psnr", -1.0)
+        print(f"  Resumed at epoch {start_epoch} (best_psnr={best_psnr:.2f} dB)")
+
+    if args.start_epoch is not None:
+        start_epoch = args.start_epoch
+        print(f"  Explicit start_epoch set to {start_epoch}")
+
+    for epoch in range(start_epoch, args.epochs):
         model.train()
         tot_loss = 0.0
         for step, (gt, cp1, cp2) in enumerate(train_loader, 1):
@@ -171,7 +186,13 @@ def train(args):
         enh_psnr /= max(1, n)
         print(f"Epoch {epoch}/{args.epochs} | loss={tot_loss / max(1, len(train_loader)):.6f} | raw={raw_psnr:.2f} dB -> enhanced={enh_psnr:.2f} dB ({enh_psnr - raw_psnr:+.2f} dB)")
 
-        state = {"epoch": epoch, "state_dict": model.state_dict(), "val_psnr": enh_psnr}
+        state = {
+            "epoch": epoch,
+            "state_dict": model.state_dict(),
+            "optimizer_state": optimizer.state_dict(),
+            "val_psnr": enh_psnr,
+        }
+        torch.save(state, ckpt_dir / f"universal_enhancer_epoch{epoch:04d}.pth.tar")
         torch.save(state, ckpt_dir / "universal_enhancer_latest.pth.tar")
         if enh_psnr > best_psnr:
             best_psnr = enh_psnr
@@ -183,6 +204,8 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--data_root", type=str, required=True)
     p.add_argument("--ckpt_dir", type=str, default="checkpoints/universal")
+    p.add_argument("--resume", type=str, default="", help="Checkpoint to resume from")
+    p.add_argument("--start_epoch", type=int, default=None, help="Override start epoch")
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--batch_size", type=int, default=8)
     p.add_argument("--patch_size", type=int, default=256)
